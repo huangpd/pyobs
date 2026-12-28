@@ -4,7 +4,7 @@ import os
 import math
 import time
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from obs import ObsClient, CompleteMultipartUploadRequest, CompletePart, ListMultipartUploadsRequest
@@ -121,6 +121,8 @@ class StreamUploader:
         self.part_size = part_size
         self.max_workers = max_workers
         self.max_retries = 5  # 单个分片上传失败重试次数
+        # upload_id -> 待合并的分片，按任务区分，多线程可共用同一个实例
+        self._final_parts: dict[str, dict[int, str]] = {}
 
     def abort_upload(self, object_key: str, upload_id: str | None = None) -> bool:
         """
@@ -183,6 +185,7 @@ class StreamUploader:
         stream_iterator: Iterable[bytes],
         total_size: int | None = None,
         mode: str = "ab",
+        before_complete: Callable[[], None] | None = None,
     ) -> int:
         """
         【第二步】接收数据流，执行并发分片上传
@@ -195,6 +198,8 @@ class StreamUploader:
             - HTTP 206 时：``total_size = context.offset + int(resp.headers["Content-Length"])``
             - HTTP 200 时：``total_size = int(resp.headers["Content-Length"])``
         :param mode: "ab" 代表追加(续传)，"wb" 代表覆盖(重传)
+        :param before_complete: (可选) 所有分片传完、合并之前调用。抛出异常则不合并，已传分片保留。
+            多机场景可在此确认任务仍归自己所有。
         :return: 文件在 OBS 上的总大小 (int) -> (旧offset + 本次上传量)
         """
         if mode == "wb":
@@ -277,6 +282,16 @@ class StreamUploader:
                 uploaded_offset=context.offset,
             )
 
+            # 断点之前的分片必须齐全，listParts 中途失败时合并出来会缺数据
+            parts = self._final_parts.get(context.upload_id)
+            if parts is not None:
+                resumed = sum(n < context.next_part for n in parts)
+                if resumed != context.next_part - 1:
+                    raise Exception(f"历史分片没有查全，放弃合并: {context.key}，"
+                                    f"应有 {context.next_part - 1} 个，实际 {resumed} 个")
+
+            if before_complete is not None:
+                before_complete()
             self._complete_upload(context.key, context.upload_id)
             return context.offset + bytes_uploaded
 
@@ -345,6 +360,8 @@ class StreamUploader:
             parts_map, listed_bytes = self._fetch_uploaded_parts_map(key, uid)
             if uploaded_offset <= 0 and listed_bytes > 0:
                 uploaded_offset = listed_bytes
+            # 断点之后的残留分片会重新下载，不能再参与合并，否则末尾会多出重复数据
+            parts_map = {n: etag for n, etag in parts_map.items() if n < start_part}
 
         pbar = None
         if tqdm:
@@ -462,7 +479,7 @@ class StreamUploader:
                 if pbar is not None:
                     pbar.close()
 
-        self._final_parts_map = parts_map
+        self._final_parts[uid] = parts_map
         return total_stream_bytes
 
     def _upload_part_with_retry(self, key: str, uid: str, p_num: int, data: bytes):
@@ -535,10 +552,11 @@ class StreamUploader:
         """合并分片"""
         logger.info("流传输结束，正在请求合并分片...")
 
-        if not hasattr(self, '_final_parts_map') or not self._final_parts_map:
-            self._final_parts_map, _ = self._fetch_uploaded_parts_map(key, uid)
+        parts_map = self._final_parts.pop(uid, None)
+        if parts_map is None:
+            parts_map, _ = self._fetch_uploaded_parts_map(key, uid)
 
-        if not self._final_parts_map:
+        if not parts_map:
             logger.warning(f"⚠️ 数据流为空（0 字节），跳过上传: {key}")
             try:
                 self.client.abortMultipartUpload(self.bucket, key, uid)
@@ -549,7 +567,7 @@ class StreamUploader:
 
         sorted_parts = [
             CompletePart(partNum=k, etag=v)
-            for k, v in sorted(self._final_parts_map.items())
+            for k, v in sorted(parts_map.items())
         ]
 
         resp = self.client.completeMultipartUpload(

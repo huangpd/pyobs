@@ -184,7 +184,7 @@ class TestAbortWarning(unittest.TestCase):
         uploader, mock_client = _make_uploader()
         # _make_uploader 把 _complete_upload mock 掉了，这里测的是真实实现
         uploader._complete_upload = StreamUploader._complete_upload.__get__(uploader, StreamUploader)
-        uploader._final_parts_map = {}
+        uploader._final_parts["uid"] = {}
         mock_client.listParts.return_value.status = 200
         mock_client.listParts.return_value.body.parts = []
         mock_client.listParts.return_value.body.isTruncated = False
